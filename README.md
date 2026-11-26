@@ -37,7 +37,7 @@ V4 模式先将 `input_len × hit_rate` 按 4096 向下取整，再加 32 token 
 
 ## 配置示例
 
-下面使用 32K/40 并发和 128K/10 并发两个 case，输出均为 512 token。服务地址、模型和语料路径需要填写现场值。
+下面使用 32K/40 并发和 128K/10 并发两个 case，输出均为 512 token。第一个 case 的正式请求以 8 RPS 为目标，第二个 case 按默认值不限速发送。服务地址、模型和语料路径需要填写现场值。
 
 ```json
 {
@@ -51,7 +51,7 @@ V4 模式先将 `input_len × hit_rate` 按 4096 向下取整，再加 32 token 
     }
   ],
   "cases": [
-    {"input_len": 32768, "output_len": 512, "hit_rate": 0.9, "concurrency": 40, "num_requests": 40},
+    {"input_len": 32768, "output_len": 512, "hit_rate": 0.9, "concurrency": 40, "num_requests": 40, "request_rate": 8},
     {"input_len": 131072, "output_len": 512, "hit_rate": 0.9, "concurrency": 10, "num_requests": 10}
   ],
   "modes": ["hbm", "cache", "posix-reset"],
@@ -74,6 +74,7 @@ V4 模式先将 `input_len × hit_rate` 按 4096 向下取整，再加 32 token 
 | `services[].dp_rank` | 可选固定 DP，CLI 的 `--dp-rank` 可覆盖 |
 | `input_len`、`output_len` | 每条正式请求的输入和输出 token 数 |
 | `concurrency`、`num_requests` | 整个正式组的并发和请求数，要求并发不超过请求数 |
+| `cases[].request_rate` | 可选，正式测量的目标发送速率，单位为请求/秒（RPS）。默认 `0`，表示不限速。`concurrency` 仍控制最大并发。 |
 | `hit_rate` | 目标比例，范围 0～1；单独执行 `hbm-no-cache` 时可省略 |
 | `block_tokens` | 可选预埋长度对齐参数，默认 1；两个 V4 模式固定按 4096/32 计算 |
 | `ucm_warmup` | 默认一轮 8K/4 请求/4 并发的独立预热，也兼容 `warmup` 字段 |
@@ -81,6 +82,8 @@ V4 模式先将 `input_len × hit_rate` 按 4096 向下取整，再加 32 token 
 | `metrics.enabled` | 详细采集开关，默认 false；正式窗口的轻量计数默认读取 |
 | `aisbench.command` | AISBench 可执行文件，默认 `ais_bench` |
 | `aisbench.configs_dir` | 可选配置目录，默认从当前 Python 环境的 AISBench 安装位置定位 |
+
+预埋和加载预热使用 `request_rate=0`。P/D 分离时，正式测量的发送速率应用于发往 proxy 的请求。
 
 普通模式的目标预埋长度按 `block_tokens` 向下取整，100% 目标会预留尾部重算空间。V4 模式会为额外 32 token 保留空间，32768、100% 对应的预埋长度也为 28704。取整为 0 时跳过该组预埋。目标命中率与对齐后的预埋长度分别记录在结果中。
 
