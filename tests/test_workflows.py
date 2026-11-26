@@ -12,7 +12,7 @@ import threading
 import unittest
 from unittest import mock
 
-from abpb import aisbench, dataset, runner, reporting
+from abpb import aisbench, dataset, metrics, runner, reporting
 from abpb.config import Case, VALID_MODES, load_config
 from test_core import FakeTokenizer, write_config
 
@@ -58,11 +58,12 @@ class WorkflowTests(unittest.TestCase):
         self.events = []
         self.barriers = {}
         self.fail_seed = False
+        self.capture_configs = []
         owner = self
 
         class Capture:
             def __init__(self, *args, **kwargs):
-                pass
+                owner.capture_configs.append(args[1])
 
             def start(self):
                 owner.events.append(("before", None))
@@ -76,7 +77,7 @@ class WorkflowTests(unittest.TestCase):
         self.stack = ExitStack()
         self.stack.enter_context(mock.patch("abpb.runner.MetricsCapture", Capture))
         self.stack.enter_context(mock.patch("abpb.runner.time.sleep"))
-        self.stack.enter_context(
+        self.health_get = self.stack.enter_context(
             mock.patch("abpb.runner.metrics._get", return_value="healthy")
         )
         self.tokenizer = self.stack.enter_context(
@@ -87,7 +88,7 @@ class WorkflowTests(unittest.TestCase):
         self.stack.enter_context(
             mock.patch("abpb.runner.aisbench.execute", side_effect=self.execute)
         )
-        self.stack.enter_context(
+        self.reset_call = self.stack.enter_context(
             mock.patch("abpb.runner.metrics.reset_prefix_cache", side_effect=self.reset)
         )
 
@@ -107,7 +108,7 @@ class WorkflowTests(unittest.TestCase):
             .read_text(encoding="utf-8")
             .splitlines()
         ]
-        self.events.append((label, {**kwargs, "rows": rows}))
+        self.events.append((label, {**kwargs, "rows": rows, "base_url": service.base_url}))
         if label.startswith("seed"):
             if self.fail_seed:
                 raise aisbench.AisbenchError("seed failed")
@@ -286,6 +287,93 @@ class WorkflowTests(unittest.TestCase):
             list(Path(self.config.results_dir).glob(".posix_pending_*.json"))
         )
 
+    def test_pd_seed_targets_keep_warmup_and_measurement_on_proxy(self):
+        urls = ("http://p0:8000", "http://p1:8000")
+        service = replace(
+            self.config.services[0],
+            base_url="http://proxy:8000",
+            dp=1,
+            seed_base_urls=urls,
+            health_urls=("http://proxy:8000/healthcheck", "http://p0:8000/health"),
+            metrics_urls=tuple(url + "/metrics" for url in urls),
+            reset_base_urls=urls + ("http://d0:8000",),
+        )
+        self.config.services = [service]
+        for mode in ("hbm", "hbm-shared", "hbm-shared-v4", "cache", "posix-reset"):
+            with self.subTest(mode=mode):
+                self.events.clear()
+                self.health_get.reset_mock()
+                self.reset_call.reset_mock()
+                self.barriers = (
+                    {mode: threading.Barrier(2)} if mode in runner.PARALLEL_MODES else {}
+                )
+                results = self.run_mode(mode)
+                self.assertEqual(results[0].status, "complete")
+                self.assertEqual(
+                    [call.args[0] for call in self.health_get.call_args_list],
+                    list(service.health_urls),
+                )
+                seeds = [value for label, value in self.events if label.startswith("seed")]
+                self.assertEqual(len(seeds), 4)
+                for group in (seeds[:2], seeds[2:]):
+                    self.assertCountEqual([item["base_url"] for item in group], urls)
+                    self.assertEqual(group[0]["rows"], group[1]["rows"])
+                    self.assertTrue(all(item["dp_rank"] is None for item in group))
+                    expected_count = 1 if mode in runner.SHARED_MODES else 4
+                    self.assertTrue(all(len(item["rows"]) == expected_count for item in group))
+                for label, value in self.events:
+                    if label.startswith(("warmup_load", "measure")):
+                        self.assertEqual(value["base_url"], service.base_url)
+                self.assertEqual(self.capture_configs[-1]["urls"], service.metrics_urls)
+                if mode in runner.RESET_EXTERNAL:
+                    self.assertEqual(
+                        [call.args[0] for call in self.reset_call.call_args_list],
+                        list(service.reset_base_urls) * 2,
+                    )
+                    self.assertEqual(
+                        set(results[0].reset["endpoints"]), set(service.reset_base_urls)
+                    )
+                self.assertEqual(
+                    [label for label, _ in self.events][-3:], ["before", "measure", "after"]
+                )
+
+    def test_failed_pd_health_or_reset_stops_before_measurement(self):
+        self.config.services = [
+            replace(
+                self.config.services[0],
+                health_urls=("http://p0:8000/health", "http://d0:8000/health"),
+                reset_base_urls=("http://p0:8000", "http://d0:8000"),
+            )
+        ]
+        self.health_get.side_effect = ["healthy", OSError("D health failed")]
+        results = self.run_mode("cache")
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(self.events, [])
+        self.health_get.side_effect = None
+        self.reset_call.side_effect = [dict(success=True), metrics.ResetError("D reset failed")]
+        results = self.run_mode("cache")
+        self.assertEqual(results[0].status, "error")
+        self.assertFalse(any(label in ("before", "measure") for label, _ in self.events))
+
+    def test_pd_posix_restart_requires_the_same_seed_endpoints(self):
+        service = replace(
+            self.config.services[0], seed_base_urls=("http://p0:8000", "http://p1:8000")
+        )
+        self.config.services = [service]
+        self.run_mode("posix-seed")
+        pointer = next(Path(self.config.results_dir).glob(".posix_pending_*.json"))
+        source = json.loads(pointer.read_text())["manifest"]
+        seeds = [value for label, value in self.events if label.startswith("seed")]
+        self.assertEqual([item["base_url"] for item in seeds], list(service.seed_base_urls) * 2)
+        self.events.clear()
+        self.assertEqual(self.run_mode("posix-run")[0].status, "complete")
+        self.assertFalse(any(label.startswith("seed") for label, _ in self.events))
+        self.config.raw["seed_run"] = source
+        self.config.services = [replace(service, seed_base_urls=service.seed_base_urls[:1])]
+        self.events.clear()
+        self.assertEqual(self.run_mode("posix-run")[0].status, "error")
+        self.assertEqual(self.events, [])
+
     def test_corpus_picker_records_unused_prefixes_and_keeps_random_tail(self):
         corpus = [f"row-{i}-contents" for i in range(8)]
         history = self.root / "picked.json"
@@ -369,6 +457,85 @@ class ConcurrentConfigTests(unittest.TestCase):
 
 
 class ReportIntegrationTests(unittest.TestCase):
+    def test_pd_metrics_combine_tokens_and_preserve_each_endpoint(self):
+        from abpb import collect_ucm_metrics
+        from abpb.metrics_capture import MetricsCapture
+
+        urls = ["http://p0:8000/metrics", "http://p1:8000/metrics"]
+        state = {"measured": False, "restarted": False}
+
+        def fetch(url, timeout):
+            endpoint = urls.index(url)
+            scale = 1 if endpoint == 0 else 3
+            phase = int(state["measured"])
+            values = {
+                "vllm:prefix_cache_queries_total": (100 + 100 * phase) * scale,
+                "vllm:prefix_cache_hits_total": 10 + 50 * phase if endpoint == 0 else 0,
+                "vllm:external_prefix_cache_queries_total": (100 + 100 * phase) * scale,
+                "vllm:external_prefix_cache_hits_total": (20 + 20 * phase) * scale,
+                "ucm:cache_load_success_shards_total": (10 + 4 * phase) * scale,
+                "ucm:cache_posix_load_success_shards_total": (2 + phase) * scale,
+                "ucm:posix_s2h_bytes_total": (1000 + 1024 * phase) * scale,
+                "ucm:connector_wait_for_save_duration_ms_count": (1 + phase) * scale,
+                "ucm:connector_wait_for_save_duration_ms_sum": (
+                    100 + (200 + 100 * endpoint) * phase
+                ) * scale,
+            }
+            if state["restarted"] and endpoint == 1:
+                values["vllm:prefix_cache_queries_total"] = 1
+            labels = 'model_name="m",engine="0",worker_rank="0"'
+            text = "".join(f"{name}{{{labels}}} {value}\n" for name, value in values.items())
+            count = values["ucm:connector_wait_for_save_duration_ms_count"]
+            for bound in ("500", "+Inf"):
+                text += (
+                    "ucm:connector_wait_for_save_duration_ms_bucket"
+                    f'{{{labels},le="{bound}"}} {count}\n'
+                )
+            return text
+
+        for detailed, restarted in ((False, False), (True, False), (False, True)):
+            with (
+                self.subTest(detailed=detailed, restarted=restarted),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                state.update(measured=False, restarted=False)
+                directory = Path(temp) / "metrics"
+                capture = MetricsCapture(
+                    directory,
+                    dict(enabled=detailed, urls=urls, settle_seconds=0, timeout_seconds=3),
+                )
+                with mock.patch.object(
+                    collect_ucm_metrics, "fetch_metrics", side_effect=fetch
+                ) as scrape:
+                    capture.start()
+                    state.update(measured=True, restarted=restarted)
+                    row = capture.finish({"m"})
+                self.assertCountEqual([call.args[0] for call in scrape.call_args_list], urls * 2)
+                if restarted:
+                    self.assertIsNone(row["hbm_hit_rate"])
+                    self.assertIsNone(row["external_hit_rate"])
+                    continue
+                self.assertEqual(row["hbm_hit_rate"], 0.125)
+                self.assertEqual(row["external_hit_rate"], 0.2)
+                self.assertEqual(row["host_ready_shard_fraction"], 0.75)
+                self.assertEqual(row["posix_read_bytes"], 4096)
+                if detailed:
+                    summary = json.loads((directory / "summary.json").read_text())
+                    rows = summary["pages"]["connector"]["all_ranks"]
+                    waits = [
+                        row for row in rows
+                        if row["metric"] == "connector_wait_for_save_duration_ms"
+                    ]
+                    self.assertEqual(len(waits), 2)
+                    self.assertEqual({row["avg"] for row in waits}, {200, 300})
+                    self.assertEqual(len({row["engine"] for row in waits}), 2)
+                    for endpoint in ("endpoint_01", "endpoint_02"):
+                        self.assertTrue((directory / endpoint / "before.prom").is_file())
+                        self.assertTrue((directory / endpoint / "after.prom").is_file())
+                    self.assertTrue((directory / "metrics_report.xlsx").is_file())
+                else:
+                    self.assertFalse(directory.exists())
+
     def test_legacy_results_export_new_numerical_columns(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

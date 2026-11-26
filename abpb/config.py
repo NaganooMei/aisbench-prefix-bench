@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 
 class ConfigError(ValueError):
@@ -23,6 +24,11 @@ class Service:
     dp: int = 1
     api_key: str = ""
     dp_rank: int | None = None
+    seed_base_urls: tuple[str, ...] | None = None
+    health_urls: tuple[str, ...] | None = None
+    metrics_url: str | None = None
+    metrics_urls: tuple[str, ...] | None = None
+    reset_base_urls: tuple[str, ...] | None = None
 
     @property
     def tokenizer_path(self) -> str:
@@ -124,6 +130,23 @@ def _positive_int(d: dict, key: str, where: str, default: int | None = None) -> 
     return value
 
 
+def _http_urls(value, name: str, *, base_urls: bool = False) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{name} must be a non-empty list of HTTP(S) URLs")
+    normalized = []
+    for url in value:
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise ConfigError(f"{name} must contain HTTP(S) URLs")
+        if not urlsplit(url).hostname:
+            raise ConfigError(f"Missing hostname in {name}: {url}")
+        if base_urls and ("?" in url or "#" in url):
+            raise ConfigError(f"{name} base URLs cannot have a query or fragment: {url}")
+        normalized.append(url.rstrip("/") if base_urls else url)
+    if len(set(normalized)) != len(normalized):
+        raise ConfigError(f"{name} must not contain duplicates")
+    return tuple(normalized)
+
+
 def load_config(path: str, modes: list[str] | None = None) -> Config:
     with open(path, "r", encoding="utf-8") as fh:
         raw = json.load(fh)
@@ -137,6 +160,12 @@ def load_config(path: str, modes: list[str] | None = None) -> Config:
     def resolve(p: str) -> str:
         return p if os.path.isabs(p) else os.path.join(base, p)
 
+    metrics = raw.get("metrics", {})
+    reset = raw.get("reset", {})
+    for name, options in (("metrics", metrics), ("reset", reset)):
+        if not isinstance(options, dict):
+            raise ConfigError(f"{name} must be a JSON object")
+
     services_raw = raw.get("services")
     if not isinstance(services_raw, list) or not services_raw:
         raise ConfigError("services: must be a non-empty list")
@@ -144,6 +173,39 @@ def load_config(path: str, modes: list[str] | None = None) -> Config:
     for i, item in enumerate(services_raw):
         where = f"services[{i}]"
         name = _require(item, "name", where)
+        endpoints = {}
+        for field_name in ("seed_base_urls", "health_urls"):
+            value = item.get(field_name, raw.get(field_name))
+            if field_name in item or field_name in raw:
+                endpoints[field_name] = _http_urls(
+                    value,
+                    f"{where}.{field_name}",
+                    base_urls=field_name == "seed_base_urls",
+                )
+        service_metrics = item.get("metrics", metrics)
+        service_reset = item.get("reset", reset)
+        for field_name, options in (
+            ("metrics", service_metrics),
+            ("reset", service_reset),
+        ):
+            if not isinstance(options, dict):
+                raise ConfigError(f"{where}.{field_name} must be a JSON object")
+        if "url" in service_metrics and "urls" in service_metrics:
+            raise ConfigError(
+                f"{where}: configure only one of metrics.url and metrics.urls"
+            )
+        if "urls" in service_metrics:
+            endpoints["metrics_urls"] = _http_urls(
+                service_metrics["urls"], f"{where}.metrics.urls"
+            )
+        elif "url" in service_metrics:
+            endpoints["metrics_url"] = _http_urls(
+                [service_metrics["url"]], f"{where}.metrics.url"
+            )[0]
+        if "base_urls" in service_reset:
+            endpoints["reset_base_urls"] = _http_urls(
+                service_reset["base_urls"], f"{where}.reset.base_urls", base_urls=True
+            )
         services.append(
             Service(
                 name=str(name),
@@ -160,6 +222,7 @@ def load_config(path: str, modes: list[str] | None = None) -> Config:
                         else None
                     ),
                 ),
+                **endpoints,
             )
         )
     names = [s.name for s in services]
@@ -227,10 +290,8 @@ def load_config(path: str, modes: list[str] | None = None) -> Config:
             "Run posix-seed and posix-run separately, with a service restart between them"
         )
 
-    metrics = raw.get("metrics", {})
     if metrics.get("collector_path"):
         metrics["collector_path"] = resolve(metrics["collector_path"])
-    reset = raw.get("reset", {})
     aisbench = raw.get("aisbench", {})
 
     config = Config(

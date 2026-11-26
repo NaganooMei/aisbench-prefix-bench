@@ -1,6 +1,6 @@
 # aisbench-prefix-bench
 
-使用 AISBench 执行与 [vllmbench](https://github.com/NaganooMei/vllmbench/tree/4801ebb) 相同的缓存性能测试流程，保留多服务配置。数据构造沿用 [aisbench_auto_tools_prefix](https://github.com/rayn-zzz/aisbench_auto_tools_prefix) 的语料方式。
+使用 AISBench 执行与 [vllmbench](https://github.com/NaganooMei/vllmbench/tree/8ce2298) 对齐的缓存性能测试流程，支持多服务、定向预埋和多 Prefill 指标采集。数据构造沿用 [aisbench_auto_tools_prefix](https://github.com/rayn-zzz/aisbench_auto_tools_prefix) 的语料方式。
 
 ## 快速使用
 
@@ -126,6 +126,35 @@ python bench.py report results
 ```
 
 原来的 `python bench.py run <config>` 仍按 `modes` 顺序执行多服务、多 case 矩阵，默认 modes 为 `hbm`、`cache`、`posix-reset`。重启 Posix 的两个阶段需要分别运行。每个 AISBench 调用使用独立临时配置名称，支持各 DP 同时启动。
+
+## P/D 分离
+
+服务的 `base_url` 填 proxy，正式测量和加载预热通过该地址发送。`seed_base_urls`、`health_urls`、`metrics.url` / `metrics.urls` 与 vllmbench 使用相同的字段名和语义。它们可以放在顶层作为所有服务的默认值，也可以写在 `services[]` 中覆盖对应服务的地址。
+
+`metrics.enabled`、采集等待时间和 reset 超时等运行选项使用顶层配置，`services[]` 中的 `metrics` 和 `reset` 用于指定地址。
+
+| 配置 | 用途 |
+| --- | --- |
+| `seed_base_urls` | 列出 Prefill API 根地址，每个地址接收同一份预埋数据。显式地址预埋省略 DP rank header，日志名为 `seed_endpoint0`、`seed_endpoint1` 等 |
+| `health_urls` | 填完整的健康检查 URL。所有检查通过后开始预热，例如 proxy 的 `/healthcheck` 和 P/D 的 `/health` |
+| `metrics.url` / `metrics.urls` | 填一个或多个 Prefill 的完整 `/metrics` URL，两种字段任选一种 |
+| `reset.base_urls` | 列出需要清缓存的 P/D API 根地址，逐个调用 `/reset_prefix_cache` 并检查 JSON 成功确认 |
+
+`seed_base_urls` 覆盖正式 case 和预热组的预埋目标，沿用各模式的串行或并行规则。每个地址应对应要覆盖的 Prefill API 入口，也可以使用只注册单个 Prefill 的 proxy。正式组的请求数与并发数由 case 控制。`dp` 控制加载预热覆盖的 DP rank，配置外部 P 入口、加载预热通过 proxy 时可按示例设为 1。
+
+多 Prefill 的命中率先汇总各端点的命中与查询 token 增量，再计算比率。采集地址只列 P，D 的 external 命中计数可能包含 P→D KV 传输。默认轻量计数和 `--collect-metrics` 都支持 `metrics.urls`。详细快照保存在 `metrics/endpoint_01/` 等子目录，合并报表通过 endpoint 标签区分相同的 engine/rank。
+
+官方示例 proxy 的 reset 返回空 HTTP 200。配置 `reset.base_urls` 直连所有 P/D 后端，可逐个获取 `{"success": true}` 确认。后端需启用 `VLLM_SERVER_DEV_MODE=1` 以提供 reset 接口。单服务默认使用 `base_url` 的 `/health`、`/metrics` 和 `/reset_prefix_cache`。
+
+[bench.pd.example.json](bench.pd.example.json) 提供 64K 输入、1 token 输出、32 并发、32 请求、90% 目标复用率的例子。填写模型、语料和服务地址，并按实际拓扑补全所有 P/D 端点后运行。
+
+```bash
+python bench.py cache bench.pd.example.json --dry-run
+python bench.py cache bench.pd.example.json --collect-metrics
+python bench.py hbm-shared bench.pd.example.json
+```
+
+使用 `hbm-shared` 测纯 HBM 对照时，服务配置需要停用 UCM。Posix 重启测试会记录预埋端点，`posix-run` 使用相同端点集合匹配保存的数据。
 
 ## 预热与清缓存
 

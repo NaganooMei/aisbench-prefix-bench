@@ -55,6 +55,59 @@ def write_config(tmp: str, **overrides) -> str:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_pd_endpoints_and_service_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(
+                tmp,
+                seed_base_urls=["http://p0:8000/", "http://p1:8000"],
+                health_urls=["http://proxy:8000/healthcheck"],
+                metrics={"urls": ["http://p0:8000/metrics", "http://p1:8000/metrics"]},
+                reset={"base_urls": ["http://p0:8000/", "http://d0:8000"]},
+            )
+            config = load_config(path)
+            service = config.services[0]
+            self.assertEqual(service.seed_base_urls, ("http://p0:8000", "http://p1:8000"))
+            self.assertEqual(service.health_urls, ("http://proxy:8000/healthcheck",))
+            self.assertEqual(
+                service.metrics_urls,
+                ("http://p0:8000/metrics", "http://p1:8000/metrics"),
+            )
+            self.assertEqual(service.reset_base_urls, ("http://p0:8000", "http://d0:8000"))
+
+            with open(path, encoding="utf-8") as source:
+                raw = json.load(source)
+            raw["services"][0].update(
+                seed_base_urls=["http://other-p:8000"],
+                health_urls=["http://other-p:8000/health"],
+                metrics={"url": "http://other-p:8000/metrics"},
+                reset={"base_urls": ["http://other-p:8000"]},
+            )
+            with open(path, "w", encoding="utf-8") as target:
+                json.dump(raw, target)
+            service = load_config(path).services[0]
+            self.assertEqual(service.seed_base_urls, ("http://other-p:8000",))
+            self.assertEqual(service.health_urls, ("http://other-p:8000/health",))
+            self.assertEqual(service.metrics_url, "http://other-p:8000/metrics")
+            self.assertIsNone(service.metrics_urls)
+            self.assertEqual(service.reset_base_urls, ("http://other-p:8000",))
+
+    def test_invalid_pd_endpoints_are_rejected(self):
+        for overrides in (
+            {"seed_base_urls": []},
+            {"seed_base_urls": None},
+            {"seed_base_urls": ["http://p:8000", "http://p:8000/"]},
+            {"seed_base_urls": ["http://p:8000?rank=0"]},
+            {"health_urls": "http://p:8000/health"},
+            {"health_urls": ["file:///health"]},
+            {"metrics": {"url": "http://p/metrics", "urls": ["http://p/metrics"]}},
+            {"metrics": {"urls": []}},
+            {"metrics": {"url": "http:///metrics"}},
+            {"reset": {"base_urls": ["http://p:8000#fragment"]}},
+        ):
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ConfigError):
+                    load_config(write_config(tmp, **overrides))
+
     def test_prefix_is_block_aligned(self):
         case = Case(1024, 1, 0.9, 4, 8)
         self.assertEqual(case.prefix_tokens(128), 896)

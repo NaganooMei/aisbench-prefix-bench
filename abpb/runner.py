@@ -1,9 +1,9 @@
-"""AISBench execution with the vllmbench 4801ebb benchmark workflow."""
+"""AISBench execution with the vllmbench cache benchmark workflow."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -136,20 +136,31 @@ def _ranks(service):
 def _seed(config, service, case, built, prefix_dir, out_dir, mode, log):
     if not built.prefix_rows:
         return
-    ranks = (
-        [service.dp_rank] if mode in ("posix-seed", "posix-reset") else _ranks(service)
-    )
+    if service.seed_base_urls:
+        targets = [
+            (f"seed_endpoint{index}", None, replace(service, base_url=url))
+            for index, url in enumerate(service.seed_base_urls)
+        ]
+    else:
+        ranks = (
+            [service.dp_rank] if mode in ("posix-seed", "posix-reset") else _ranks(service)
+        )
+        targets = [
+            ("seed_auto" if rank is None else f"seed_dp{rank}", rank, service)
+            for rank in ranks
+        ]
     shared = mode in SHARED_MODES
     seed_len = built.prefix_tokens + (1 if mode == "hbm-shared" else 0)
 
-    def send(rank):
-        label = "seed_auto" if rank is None else f"seed_dp{rank}"
+    def send(target):
+        label, rank, destination = target
         log(
-            f"    {label} requests={len(built.prefix_rows)} concurrency={1 if shared else case.concurrency}"
+            f"    {label} {destination.base_url} requests={len(built.prefix_rows)} "
+            f"concurrency={1 if shared else case.concurrency}"
         )
         return _measure(
             config,
-            service,
+            destination,
             prefix_dir,
             os.path.join(out_dir, label),
             os.path.join(out_dir, label + ".log"),
@@ -161,12 +172,12 @@ def _seed(config, service, case, built, prefix_dir, out_dir, mode, log):
             seed_len,
         )
 
-    if mode in PARALLEL_MODES and len(ranks) > 1:
-        with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
-            list(pool.map(send, ranks))
+    if mode in PARALLEL_MODES and len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            list(pool.map(send, targets))
     else:
-        for rank in ranks:
-            send(rank)
+        for target in targets:
+            send(target)
     time.sleep(
         max(float(config.raw.get("seed_settle_seconds", 1)), config.metrics_settle)
     )
@@ -220,6 +231,8 @@ def _fingerprint(config, service):
         cases=[asdict(case) for case in config.cases],
         block=config.block_tokens,
     )
+    if service.seed_base_urls:
+        value["seed_base_urls"] = service.seed_base_urls
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -263,13 +276,20 @@ def _load_entry(entry):
 
 
 def _reset(config, service, mode, log):
-    return metrics.reset_prefix_cache(
-        service.base_url,
-        RESET_EXTERNAL[mode],
-        config.reset_timeout,
-        config.reset_interval,
-        log,
-    )
+    targets = service.reset_base_urls or (service.base_url,)
+    results = {}
+    for url in targets:
+        log(f"    reset {url}")
+        results[url] = metrics.reset_prefix_cache(
+            url,
+            RESET_EXTERNAL[mode],
+            config.reset_timeout,
+            config.reset_interval,
+            log,
+        )
+    if len(targets) == 1:
+        return results[targets[0]]
+    return {"success": True, "endpoints": results}
 
 
 def _warmup(config, service, entry, mode, directory, log):
@@ -371,7 +391,7 @@ def run_all(config, log=print, dry_run=False):
                 warmups=warmups,
             )
             if dry_run:
-                targets = (
+                targets = service.seed_base_urls or (
                     [service.dp_rank]
                     if mode in ("posix-seed", "posix-reset")
                     else _ranks(service)
@@ -379,11 +399,14 @@ def run_all(config, log=print, dry_run=False):
                 if mode in ("posix-run", "hbm-no-cache"):
                     targets = []
                 log(
-                    f"[dry-run] {service.name} {mode} seed_targets={targets} cases={len(config.cases)} warmup={settings['enabled'] and mode != 'hbm-no-cache'}"
+                    f"[dry-run] {service.name} {mode} base_url={service.base_url} "
+                    f"seed_targets={targets} cases={len(config.cases)} "
+                    f"warmup={settings['enabled'] and mode != 'hbm-no-cache'}"
                 )
                 continue
             try:
-                metrics._get(service.base_url + "/health", config.metrics_timeout)
+                for url in service.health_urls or (service.base_url + "/health",):
+                    metrics._get(url, config.metrics_timeout)
                 if mode == "posix-run":
                     source = config.raw.get("seed_run")
                     source = (
@@ -514,7 +537,8 @@ def run_all(config, log=print, dry_run=False):
                             directory / "metrics",
                             dict(
                                 enabled=config.metrics_enabled,
-                                url=service.base_url + "/metrics",
+                                url=service.metrics_url or service.base_url + "/metrics",
+                                urls=service.metrics_urls,
                                 settle_seconds=config.metrics_settle,
                                 timeout_seconds=config.metrics_timeout,
                                 collector_path=config.raw.get("metrics", {}).get(

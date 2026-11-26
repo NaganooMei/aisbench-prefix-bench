@@ -1,0 +1,28 @@
+{
+  "services": [
+    {
+      "name": "glm53-pd",
+      "base_url": "http://<PROXY_IP>:8000",
+      "served_model": "glm",
+      "model_path": "/models/GLM-5.3-Flash-w8a8-mxfp8",
+      "dp": 1,
+      "seed_base_urls": ["http://<P_IP>:8000"],
+      "health_urls": [
+        "http://<PROXY_IP>:8000/healthcheck",
+        "http://<P_IP>:8000/health",
+        "http://<D_IP>:8000/health"
+      ],
+      "metrics": {"urls": ["http://<P_IP>:8000/metrics"]},
+      "reset": {"base_urls": ["http://<P_IP>:8000", "http://<D_IP>:8000"]}
+    }
+  ],
+  "cases": [
+    {"input_len": 65536, "output_len": 1, "hit_rate": 0.9, "concurrency": 32, "num_requests": 32}
+  ],
+  "modes": ["cache"],
+  "corpus_path": "/data/datasets/GSM8K.jsonl",
+  "work_dir": "work",
+  "results_dir": "results",
+  "metrics": {"enabled": true, "settle_seconds": 1, "timeout_seconds": 10},
+  "reset": {"timeout_seconds": 60, "retry_interval_seconds": 1}
+}
