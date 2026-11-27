@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 
@@ -21,6 +22,16 @@ class FakeTokenizer:
 
     def decode(self, ids, skip_special_tokens=True):
         return "".join(chr(i) for i in ids)
+
+
+class DriftingTokenizer(FakeTokenizer):
+    def decode(self, ids, skip_special_tokens=True):
+        text = super().decode(ids, skip_special_tokens=skip_special_tokens)
+        if text.startswith("xxx"):
+            return text[:-1]
+        if text.startswith("zz") and len(ids) >= 16:
+            return ""
+        return text
 
 
 def write_config(tmp: str, **overrides) -> str:
@@ -155,6 +166,51 @@ class ConfigTests(unittest.TestCase):
 
 
 class DatasetTests(unittest.TestCase):
+    def test_fit_compensates_for_tokens_lost_in_round_trip(self):
+        tok = DriftingTokenizer()
+        fitted = dataset.fit_tokens(tok, "xxx", 16)
+        self.assertEqual(len(tok.encode(fitted)), 16)
+
+    def test_replaces_unstable_prefix_and_preserves_request_count(self):
+        tok = DriftingTokenizer()
+        corpus = ["zz", "beta", "gamma"]
+        case = Case(32, 1, 0.5, 2, 2)
+        with tempfile.TemporaryDirectory() as temp:
+            history = Path(temp) / "picked.json"
+            picker = dataset.PrefixPicker(corpus, history)
+            built = dataset.build_dataset(tok, corpus, case, 1, seed=1, picker=picker)
+
+            self.assertEqual(len(built.full_rows), 2)
+            self.assertEqual(len(built.prefix_rows), 2)
+            for prefix, prompt in zip(built.prefix_rows, built.full_rows):
+                head, ids = tok.encode(prefix), tok.encode(prompt)
+                self.assertEqual(len(head), 16)
+                self.assertEqual(len(ids), 32)
+                self.assertEqual(ids[: len(head)], head)
+
+            self.assertEqual(json.loads(history.read_text())["picked_ids"], [1, 2])
+            picker = dataset.PrefixPicker(corpus, history)
+            short = dataset.build_dataset(
+                tok, corpus, Case(14, 1, 0.5, 1, 1), 1, seed=1, picker=picker
+            )
+            self.assertEqual(short.prefix_rows, ["zzzzzzz"])
+
+    def test_exhausted_corpus_reports_drift_without_recording_partial_choices(self):
+        tok = DriftingTokenizer()
+        corpus = ["zz", "beta"]
+        with tempfile.TemporaryDirectory() as temp:
+            history = Path(temp) / "picked.json"
+            picker = dataset.PrefixPicker(corpus, history)
+            with self.assertRaisesRegex(
+                dataset.DatasetError,
+                r"prefixes of 16 tokens, found 1\. Skipped 1.*expected 16 tokens, got 0",
+            ):
+                dataset.build_dataset(
+                    tok, corpus, Case(32, 1, 0.5, 2, 2), 1, seed=1, picker=picker
+                )
+            self.assertFalse(history.exists())
+            self.assertFalse(picker.used)
+
     def test_prefix_and_tail_shape(self):
         tok = FakeTokenizer()
         case = Case(1024, 1, 0.5, 2, 6, prefix_num=2)

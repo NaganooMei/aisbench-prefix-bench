@@ -97,6 +97,8 @@ V4 模式先将 `input_len × hit_rate` 按 4096 向下取整，再加 32 token 
 
 默认每个 case、mode 和预热组各生成一个随机 32 位 seed。可以用根配置或 case 的整数 `seed` 复现随机序列，或写 `"random"`。一次预埋与正式测量复用同一份数据，程序会检查完整输入长度，以及预埋前缀与正式请求在 token 层面的对应关系。
 
+前缀经 tokenizer 解码后如果长度漂移，程序会先尝试调整，再从未使用的语料中补选。通过校验的前缀才写入 `picked_ids`。
+
 请求使用 AISBench 的流式 `/v1/completions` 模型，传输纯文本 prompt。请求设置 `ignore_eos=true` 和 `add_special_tokens=false`。每阶段检查请求成功数、失败数、实际输入 token 总数及输出 token 总数，异常会停止本模式并保存错误。
 
 ## 使用
