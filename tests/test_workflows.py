@@ -128,7 +128,7 @@ class WorkflowTests(unittest.TestCase):
                 output_throughput=count * kwargs["output_len"],
                 total_throughput=sum(map(len, rows)) + count * kwargs["output_len"],
             ),
-            "",
+            f"AISBench {label}\n│ PrefillTokenThroughput │ total │ 123.4 │\n",
             kwargs["output_dir"],
             [],
         )
@@ -137,6 +137,18 @@ class WorkflowTests(unittest.TestCase):
         self.config.modes = [mode]
         with redirect_stdout(io.StringIO()):
             return runner.run_all(self.config, log=lambda *args: None)
+
+    def test_only_formal_aisbench_output_is_printed(self):
+        self.config.modes = ["cache"]
+        with redirect_stdout(io.StringIO()) as console:
+            results = runner.run_all(self.config)
+
+        self.assertEqual(results[0].status, "complete")
+        output = console.getvalue()
+        self.assertEqual(output.count("PrefillTokenThroughput"), 1)
+        self.assertIn("AISBench measure\n│ PrefillTokenThroughput │ total │ 123.4 │", output)
+        self.assertNotIn("AISBench seed_", output)
+        self.assertNotIn("AISBench warmup_load_", output)
 
     def test_all_seed_routes_lengths_concurrency_and_measurement_window(self):
         for mode in VALID_MODES:

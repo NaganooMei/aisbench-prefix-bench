@@ -188,6 +188,7 @@ def run(cmd: list[str], log_path: str, timeout_s: float) -> str:
         except OSError as exc:
             raise AisbenchError(f"cannot launch ais_bench: {exc}") from exc
     with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+        fh.readline()  # Skip the command written by this wrapper.
         stdout = fh.read()
     if proc.returncode != 0:
         tail = "\n".join(stdout.splitlines()[-15:])

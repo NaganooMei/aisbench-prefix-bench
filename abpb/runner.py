@@ -126,7 +126,7 @@ def _measure(
             os.path.basename(output_dir),
             input_len,
         )
-    return run.metrics
+    return run
 
 
 def _ranks(service):
@@ -560,7 +560,7 @@ def run_all(config, log=print, dry_run=False):
                             log(
                                 f"    [{mode}] measure {entry['name']} seed={entry['seed']}"
                             )
-                            raw = _measure(
+                            measured = _measure(
                                 config,
                                 service,
                                 str(Path(entry["dataset_dir"]) / "full"),
@@ -573,7 +573,7 @@ def run_all(config, log=print, dry_run=False):
                                 case.num_requests,
                                 case.input_len,
                             )
-                            result.perf = _perf_metrics(raw)
+                            result.perf = _perf_metrics(measured.metrics)
                         finally:
                             if captured:
                                 try:
@@ -588,6 +588,8 @@ def run_all(config, log=print, dry_run=False):
                                     )
                                     if config.metrics_enabled:
                                         raise
+                        if measured.stdout:
+                            log(measured.stdout.rstrip("\r\n"))
                     except Exception as exc:
                         result.status, result.error = (
                             "error",

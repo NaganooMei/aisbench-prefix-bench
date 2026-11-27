@@ -196,7 +196,9 @@ reset 严格检查布尔返回值。空 HTTP 200、非法响应或超时会结�
 
 ### AISBench 原生 Prefill 指标
 
-在 `work/<run>/<service>/<mode>/<case>/measure/` 下的 AISBench 原生性能报告，以及相邻的 `measure.log` 中查看 `PrefillTokenThroughput`。当前 AISBench 主线逐请求计算输入 token 数除以 TTFT，再对这组值计算 Average、Median 和分位数。较早版本使用输入 token 总数除以 TTFT 总和，具体展示以安装版本为准。官方的口径变更记录见 [PR #427](https://github.com/AISBench/benchmark/pull/427/files)。
+每个正式 case 结束后，终端会显示 AISBench 原生输出，包括安装版本提供的 `PrefillTokenThroughput`。同一份输出也保存在 `work/<run>/<service>/<mode>/<case>/measure.log`，原生性能报告位于相邻的 `measure/` 目录。预埋和加载预热的原生输出写入各自的日志。
+
+当前 AISBench 主线逐请求计算输入 token 数除以 TTFT，再对这组值计算 Average、Median 和分位数。较早版本使用输入 token 总数除以 TTFT 总和，具体展示以安装版本为准。官方的口径变更记录见 [PR #427](https://github.com/AISBench/benchmark/pull/427/files)。
 
 ### 产物与输出长度
 
